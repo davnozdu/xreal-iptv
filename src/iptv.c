@@ -1806,10 +1806,10 @@ static int build_search(char *body, const char *query, int start, int count) {
 static int build_sections(char *body) {
     size_t o = 0;
     o += (size_t)snprintf(body + o, BODY_MAX - o, "<MediaContainer size=\"4\">\n");
-    o += (size_t)snprintf(body + o, BODY_MAX - o, "<Directory key=\"fav\" type=\"movie\" title=\"Избранное\"/>\n");
-    o += (size_t)snprintf(body + o, BODY_MAX - o, "<Directory key=\"recent\" type=\"movie\" title=\"Недавние\"/>\n");
-    o += (size_t)snprintf(body + o, BODY_MAX - o, "<Directory key=\"now\" type=\"movie\" title=\"Сейчас в эфире\"/>\n");
-    o += (size_t)snprintf(body + o, BODY_MAX - o, "<Directory key=\"all\" type=\"show\" title=\"Все каналы\"/>\n");
+    o += (size_t)snprintf(body + o, BODY_MAX - o, "<Directory key=\"/library/sections/fav/all\" type=\"movie\" title=\"Избранное\"/>\n");
+    o += (size_t)snprintf(body + o, BODY_MAX - o, "<Directory key=\"/library/sections/recent/all\" type=\"movie\" title=\"Недавние\"/>\n");
+    o += (size_t)snprintf(body + o, BODY_MAX - o, "<Directory key=\"/library/sections/now/all\" type=\"movie\" title=\"Сейчас в эфире\"/>\n");
+    o += (size_t)snprintf(body + o, BODY_MAX - o, "<Directory key=\"/library/sections/all/all\" type=\"show\" title=\"Все каналы\"/>\n");
     snprintf(body + o, BODY_MAX - o, "</MediaContainer>\n");
     return (int)strlen(body);
 }
