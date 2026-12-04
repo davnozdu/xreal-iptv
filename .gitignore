@@ -1,0 +1,6 @@
+dist/
+*.o
+*.a
+__pycache__/
+.DS_Store
+iptv-pkg.tgz
