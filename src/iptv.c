@@ -412,6 +412,54 @@ static int name_tab_find(const char *key, int *tier) {
     return -1;
 }
 
+/* При активном DP-входе пул 6 занят media_service, и 1080p не помещается в MMZ
+ * (AR_ERR_VDEC_NOMEM). Тогда для HD/UHD-канала берём его SD-двойника с тем же
+ * названием без пометки, если он есть в плейлисте. */
+static int dp_input_active(void) {
+    FILE *f = fopen("/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps", "r");
+    if (!f) return 0;
+    int fps = 0;
+    if (fscanf(f, "%d", &fps) != 1) fps = 0;
+    fclose(f);
+    return fps > 0;
+}
+
+static void strip_hd(const char *name, char *out, size_t size) {
+    copy_str(out, size, name);
+    trim(out);
+    size_t l = strlen(out);
+    const char *suffixes[] = { " UHD", " HD 50", " HD", " UHD orig", " HD orig" };
+    for (size_t i = 0; i < sizeof suffixes / sizeof suffixes[0]; i++) {
+        size_t sl = strlen(suffixes[i]);
+        if (l > sl && !strcmp(out + l - sl, suffixes[i])) {
+            out[l - sl] = 0;
+            l -= sl;
+            break;
+        }
+    }
+    trim(out);
+}
+
+static const char *stream_url_for(int idx) {
+    static char url[600];
+    copy_str(url, sizeof url, chans[idx].url);
+    if (!dp_input_active()) return url;
+    char base[128];
+    strip_hd(chans[idx].name, base, sizeof base);
+    if (!strcmp(base, chans[idx].name)) return url;      /* уже SD */
+    for (int i = 0; i < chan_n; i++) {
+        if (i == idx) continue;
+        char b2[128];
+        strip_hd(chans[i].name, b2, sizeof b2);
+        if (strcmp(b2, chans[i].name) == 0 && !strcasecmp(b2, base)) {
+            copy_str(url, sizeof url, chans[i].url);
+            logf_("поток: %s -> SD %s", chans[idx].name, chans[i].name);
+            return url;
+        }
+    }
+    return url;
+}
+
 static int chan_by_id(const char *id) {
     for (int i = 0; i < chan_n; i++) if (!strcmp(chans[i].id, id)) return i;
     return -1;
@@ -2038,7 +2086,7 @@ static void stream_dispatch(int fd, struct reqline *q) {
         if (i < 0) { respond(fd, 404, "text/plain", NULL, "no channel", 10); return; }
         char base[600];
         pthread_mutex_lock(&data_lock);
-        copy_str(base, sizeof base, chans[i].url);
+        copy_str(base, sizeof base, stream_url_for(i));
         pthread_mutex_unlock(&data_lock);
         char *body = malloc(262144);
         if (!body) { respond(fd, 503, "text/plain", NULL, "mem", 3); return; }
