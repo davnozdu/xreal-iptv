@@ -56,6 +56,7 @@ struct channel {
     char name[128];
     char group[64];
     char url[600];
+    char logo[512];
     char epgid[32];
     unsigned hash;
     unsigned char has_epg;
@@ -471,7 +472,7 @@ static void parse_m3u(const char *text) {
     int n = 0;
     char line[1024];
     size_t ll = 0;
-    char cur_name[128] = "", cur_group[64] = "", cur_id[32] = "";
+    char cur_name[128] = "", cur_group[64] = "", cur_id[32] = "", cur_logo[512] = "";
     long long t_start = ms_now();
     int lines = 0;
 
@@ -496,6 +497,15 @@ static void parse_m3u(const char *text) {
                 size_t l = strcspn(id, "\"");
                 if (l < sizeof cur_id) { memcpy(cur_id, id, l); cur_id[l] = 0; }
             } else cur_id[0] = 0;
+            char *logo = strstr(line, "tvg-logo=");
+            if (logo) {
+                logo += 9;
+                if (*logo == '\"' || *logo == '\'') {
+                    char quote = *logo++;
+                    size_t l = strcspn(logo, quote == '\"' ? "\"" : "'");
+                    if (l < sizeof cur_logo) { memcpy(cur_logo, logo, l); cur_logo[l] = 0; }
+                }
+            } else cur_logo[0] = 0;
         } else if (!strncasecmp(line, "#EXTGRP:", 8)) {
             copy_str(cur_group, sizeof cur_group, line + 8);
             trim(cur_group);
@@ -508,10 +518,12 @@ static void parse_m3u(const char *text) {
                 copy_str(c->name, sizeof c->name, cur_name);
                 copy_str(c->group, sizeof c->group, cur_group[0] ? cur_group : "без группы");
                 copy_str(c->url, sizeof c->url, line);
+                if (!strncmp(cur_logo, "http://", 7) || !strncmp(cur_logo, "https://", 8))
+                    copy_str(c->logo, sizeof c->logo, cur_logo);
                 copy_str(c->epgid, sizeof c->epgid, cur_id);
                 c->hash = fnv(c->name);
                 n++;
-                cur_name[0] = cur_group[0] = cur_id[0] = 0;
+                cur_name[0] = cur_group[0] = cur_id[0] = cur_logo[0] = 0;
             }
         }
         if (!ch) break;
@@ -539,8 +551,8 @@ static void save_playlist_cache(void) {
     if (!f) return;
     pthread_mutex_lock(&data_lock);
     for (int i = 0; i < chan_n; i++)
-        fprintf(f, "%s\t%s\t%s\t%s\t%s\n", chans[i].id, chans[i].group, chans[i].name,
-                chans[i].epgid[0] ? chans[i].epgid : "-", chans[i].url);
+        fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\n", chans[i].id, chans[i].group, chans[i].name,
+                chans[i].epgid[0] ? chans[i].epgid : "-", chans[i].url, chans[i].logo[0] ? chans[i].logo : "-");
     pthread_mutex_unlock(&data_lock);
     fclose(f);
     rename(tmp, path);
@@ -554,7 +566,7 @@ static int load_playlist_cache(void) {
     struct channel *nc = calloc(MAX_CH, sizeof(*nc));
     if (!nc) { fclose(f); return -1; }
     int n = 0;
-    char line[1400];
+    char line[2200];
     while (n < MAX_CH && fgets(line, sizeof line, f)) {
         trim(line);
         char *save = NULL;
@@ -563,6 +575,7 @@ static int load_playlist_cache(void) {
         char *nm = strtok_r(NULL, "\t", &save);
         char *eid = strtok_r(NULL, "\t", &save);
         char *url = strtok_r(NULL, "\t", &save);
+        char *logo = strtok_r(NULL, "\t", &save);
         if (!id || !nm || !url) continue;
         struct channel *c = &nc[n++];
         copy_str(c->id, sizeof c->id, id);
@@ -570,6 +583,8 @@ static int load_playlist_cache(void) {
         copy_str(c->name, sizeof c->name, nm);
         copy_str(c->epgid, sizeof c->epgid, (eid && strcmp(eid, "-")) ? eid : "");
         copy_str(c->url, sizeof c->url, url);
+        if (logo && strcmp(logo, "-") && (!strncmp(logo, "http://", 7) || !strncmp(logo, "https://", 8)))
+            copy_str(c->logo, sizeof c->logo, logo);
         c->hash = fnv(c->name);
     }
     fclose(f);
@@ -1652,18 +1667,19 @@ static int list_channels(char *body, const int *idx, int total, int start, int c
     pthread_mutex_lock(&data_lock);
     for (int k = start; k < total && k < start + count; k++) {
         int i = idx[k];
-        char sub[160], title[300], sum[600];
+        char sub[160], title[300], sum[600], thumb[32] = "";
         channel_sub_locked(i, sub, sizeof sub);
         xml_esc(chans[i].name, title, sizeof title);
         xml_esc(sub, sum, sizeof sum);
+        if (chans[i].logo[0]) snprintf(thumb, sizeof thumb, "/thumb/%s", chans[i].id);
         if (is_fav(i)) {
             char star[340];
             snprintf(star, sizeof star, "★ %s", title);
             copy_str(title, sizeof title, star);
         }
         o += (size_t)snprintf(body + o, BODY_MAX - o,
-                              "<Video ratingKey=\"%s\" type=\"movie\" title=\"%s\" summary=\"%s\"/>\n",
-                              chans[i].id, title, sum);
+                              "<Video ratingKey=\"%s\" type=\"movie\" title=\"%s\" summary=\"%s\" thumb=\"%s\"/>\n",
+                              chans[i].id, title, sum, thumb);
         if (o > BODY_MAX - 2048) break;
     }
     pthread_mutex_unlock(&data_lock);
@@ -1724,11 +1740,12 @@ static int build_all(char *body, const char *group, int start, int count) {
 static int build_details(char *body, const char *key, int play) {
     int i = chan_by_id(key);
     if (i < 0) return 0;
-    char title[300], details[300], t1[8], t2[8];
+    char title[300], details[300], t1[8], t2[8], thumb[32] = "";
     char esc_t[1200], esc_s[6000];
     char summary[2600];
     pthread_mutex_lock(&data_lock);
     xml_esc(chans[i].name, title, sizeof title);
+    if (chans[i].logo[0]) snprintf(thumb, sizeof thumb, "/thumb/%s", chans[i].id);
     xml_esc(chans[i].group, details, sizeof details);
     long long now = (long long)time(NULL);
     int a = epg_now_locked(i, now), b = epg_next_locked(i, now);
@@ -1762,8 +1779,8 @@ static int build_details(char *body, const char *key, int play) {
                        cfg.sport, key);
     snprintf(body, BODY_MAX,
              "<MediaContainer size=\"1\"><Video ratingKey=\"%s\" type=\"movie\" title=\"%s\" "
-             "summary=\"%s\" details=\"группа %s\" favorite=\"%d\" duration=\"0\">%s</Video></MediaContainer>\n",
-             key, title, esc_s, details, fid, part);
+             "summary=\"%s\" details=\"группа %s\" favorite=\"%d\" duration=\"0\" thumb=\"%s\">%s</Video></MediaContainer>\n",
+             key, title, esc_s, details, fid, thumb, part);
     (void)esc_t;
     return (int)strlen(body);
 }
@@ -2071,6 +2088,28 @@ static void serve_key(int fd, const char *url, int head_only) {
     (void)head_only;
 }
 
+static void serve_logo(int fd, const char *path, int head_only) {
+    char id[16];
+    const char *p = path + 7;
+    size_t n = strcspn(p, "/?");
+    if (!n || n >= sizeof id) { respond(fd, 404, "text/plain", NULL, "no logo", 7); return; }
+    memcpy(id, p, n); id[n] = 0;
+    int i = chan_by_id(id);
+    if (i < 0) { respond(fd, 404, "text/plain", NULL, "no logo", 7); return; }
+    char url[512];
+    pthread_mutex_lock(&data_lock);
+    copy_str(url, sizeof url, chans[i].logo);
+    pthread_mutex_unlock(&data_lock);
+    if (!url[0]) { respond(fd, 404, "text/plain", NULL, "no logo", 7); return; }
+    char *data = malloc(512 * 1024);
+    if (!data) { respond(fd, 503, "text/plain", NULL, "mem", 3); return; }
+    int got = http_get_all(url, data, 512 * 1024, 4000);
+    if (got <= 0) respond(fd, 502, "text/plain", NULL, "logo error", 10);
+    else respond(fd, 200, "application/octet-stream", "Cache-Control: public, max-age=86400\r\n", data, got);
+    free(data);
+    (void)head_only;
+}
+
 static void stream_dispatch(int fd, struct reqline *q) {
     char enc[1200], u[600];
     if (!strncmp(q->path, "/live", 5) && qs_get(q->query, "u", enc, sizeof enc)) {
@@ -2179,6 +2218,9 @@ static void *conn_thread(void *arg) {
     struct reqline q;
     if (n > 0 && parse_request(raw, &q) == 0) {
         if (q.head_only && !strncmp(q.path, "/seg", 4)) q.head_only = 0;
+        if (!strncmp(q.path, "/thumb/", 7)) {
+            serve_logo(fd, q.path, q.head_only);
+        } else
         /* порт определяем по пути: /live,/seg,/key — поток */
         if (!strncmp(q.path, "/live", 5) || !strncmp(q.path, "/seg", 4) || !strncmp(q.path, "/key", 4)) {
             stream_dispatch(fd, &q);
