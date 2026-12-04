@@ -422,17 +422,23 @@ static void parse_m3u(const char *text) {
     if (!nc) return;
     int n = 0;
     char line[1024];
+    size_t ll = 0;
     char cur_name[128] = "", cur_group[64] = "", cur_id[32] = "";
-    const char *p = text;
-    while (*p && n < MAX_CH) {
-        const char *e = strchr(p, '\n');
-        size_t len = e ? (size_t)(e - p) : strlen(p);
-        if (len >= sizeof line) len = sizeof line - 1;
-        memcpy(line, p, len);
-        line[len] = 0;
-        p = e ? e + 1 : p + strlen(p);
+    long long t_start = ms_now();
+    int lines = 0;
+
+    for (const char *p = text; ; p++) {
+        char ch = *p;
+        if (ch == '\r') continue;
+        if (ch != '\n' && ch) {
+            if (ll < sizeof line - 1) line[ll++] = ch;
+            continue;
+        }
+        line[ll] = 0;
+        ll = 0;
+        lines++;
         trim(line);
-        if (!line[0]) continue;
+        if (!line[0]) { if (!ch) break; else continue; }
         if (!strncasecmp(line, "#EXTINF", 7)) {
             char *comma = strchr(line, ',');
             if (comma) { copy_str(cur_name, sizeof cur_name, comma + 1); trim(cur_name); }
@@ -446,19 +452,21 @@ static void parse_m3u(const char *text) {
             copy_str(cur_group, sizeof cur_group, line + 8);
             trim(cur_group);
         } else if (line[0] == '#') {
-            continue;
+            /* прочее */
         } else if (!strncmp(line, "http://", 7) || !strncmp(line, "https://", 8)) {
-            if (!cur_name[0]) continue;
-            struct channel *c = &nc[n];
-            snprintf(c->id, sizeof c->id, "c%08x", fnv(line) & 0xffffffffu);
-            copy_str(c->name, sizeof c->name, cur_name);
-            copy_str(c->group, sizeof c->group, cur_group[0] ? cur_group : "без группы");
-            copy_str(c->url, sizeof c->url, line);
-            copy_str(c->epgid, sizeof c->epgid, cur_id);
-            c->hash = fnv(c->name);
-            n++;
-            cur_name[0] = cur_group[0] = cur_id[0] = 0;
+            if (cur_name[0] && n < MAX_CH) {
+                struct channel *c = &nc[n];
+                snprintf(c->id, sizeof c->id, "c%08x", fnv(line) & 0xffffffffu);
+                copy_str(c->name, sizeof c->name, cur_name);
+                copy_str(c->group, sizeof c->group, cur_group[0] ? cur_group : "без группы");
+                copy_str(c->url, sizeof c->url, line);
+                copy_str(c->epgid, sizeof c->epgid, cur_id);
+                c->hash = fnv(c->name);
+                n++;
+                cur_name[0] = cur_group[0] = cur_id[0] = 0;
+            }
         }
+        if (!ch) break;
     }
     if (!n) {
         logf_("плейлист: каналов не найдено");
@@ -470,7 +478,7 @@ static void parse_m3u(const char *text) {
     chans = nc;
     chan_n = n;
     pthread_mutex_unlock(&data_lock);
-    logf_("плейлист: %d каналов", n);
+    logf_("плейлист: %d каналов, строк %d, разбор %lld мс", n, lines, ms_now() - t_start);
     name_tab_build();
 }
 
@@ -484,7 +492,7 @@ static void save_playlist_cache(void) {
     pthread_mutex_lock(&data_lock);
     for (int i = 0; i < chan_n; i++)
         fprintf(f, "%s\t%s\t%s\t%s\t%s\n", chans[i].id, chans[i].group, chans[i].name,
-                chans[i].epgid, chans[i].url);
+                chans[i].epgid[0] ? chans[i].epgid : "-", chans[i].url);
     pthread_mutex_unlock(&data_lock);
     fclose(f);
     rename(tmp, path);
@@ -512,7 +520,7 @@ static int load_playlist_cache(void) {
         copy_str(c->id, sizeof c->id, id);
         copy_str(c->group, sizeof c->group, grp ? grp : "");
         copy_str(c->name, sizeof c->name, nm);
-        copy_str(c->epgid, sizeof c->epgid, eid ? eid : "");
+        copy_str(c->epgid, sizeof c->epgid, (eid && strcmp(eid, "-")) ? eid : "");
         copy_str(c->url, sizeof c->url, url);
         c->hash = fnv(c->name);
     }
@@ -597,6 +605,7 @@ static int fetch_playlist(void) {
              cfg.m3u_dir[0] ? cfg.m3u_dir : "/media_data/iptv");
         return -1;
     }
+    long long t0 = ms_now();
     logf_("плейлист: читаю %s", src);
     char *body = malloc(PLAYLIST_MAX);
     if (!body) return -1;
@@ -612,13 +621,18 @@ static int fetch_playlist(void) {
         }
     }
     if (n <= 0) { logf_("плейлист: ошибка чтения %s (%d)", src, n); free(body); return -1; }
+    long long t1 = ms_now();
     parse_m3u(body);
+    long long t2 = ms_now();
     free(body);
+    logf_("плейлист: %d КБ, чтение %lld мс, разбор %lld мс", n / 1024, t1 - t0, t2 - t1);
     if (chan_n <= 0) return -1;
     copy_str(m3u_source, sizeof m3u_source, src);
     m3u_source_mtime = mt;
     m3u_source_size = sz;
+    long long t3 = ms_now();
     save_playlist_cache();
+    logf_("плейлист: кэш записан за %lld мс", ms_now() - t3);
     m3u_loaded_at = time(NULL);
     return 0;
 }
@@ -2053,7 +2067,7 @@ static void *refresh_thread(void *arg) {
     (void)arg;
     int first = 1;
     for (;;) {
-        int wait_s = first ? 5 : 60;
+        int wait_s = first ? 2 : 60;
         first = 0;
         for (int s = 0; s < wait_s && running; s++) sleep(1);
         if (!running) break;
@@ -2202,7 +2216,7 @@ int main(int argc, char **argv) {
     logf_("старт: portal %d, stream %d", cfg.port, cfg.sport);
 
     if (load_playlist_cache() != 0) {
-        if (fetch_playlist() != 0) logf_("плейлиста нет — портал будет пустым");
+        logf_("кэша плейлиста нет — загружу в фоне");
     } else {
         /* запомним, из какого файла собран кэш, чтобы заметить новый в папке */
         {
