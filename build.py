@@ -38,7 +38,7 @@ def main():
                 f'-I{ROOT}/src', *map(str, SRC), *map(str, BEARSSL), '-o', str(target),
                 '-lpthread']
     if not args.host:
-        cmd.append('-static')
+        cmd += ['-static', '-s']   # статический и без отладочных символов
     print(' '.join(cmd))
     subprocess.run(cmd, check=True)
     print(f'{target} ({target.stat().st_size} bytes)')
