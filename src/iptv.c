@@ -1835,16 +1835,26 @@ static int portal_dispatch(char *body, const char *path, const char *query, int 
         snprintf(body, BODY_MAX, "<MediaContainer machineIdentifier=\"xreal-iptv\" signedIn=\"1\" configured=\"1\"/>\n");
     } else if (!strcmp(path, "/library/sections")) {
         build_sections(body);
-    } else if (!strcmp(path, "/library/sections/fav/all")) {
-        list_channels(body, favs, fav_n, start, count);
-    } else if (!strcmp(path, "/library/sections/recent/all")) {
-        list_channels(body, recents, recent_n, start, count);
-    } else if (!strcmp(path, "/library/sections/now/all")) {
-        build_now(body, start, count);
-    } else if (!strcmp(path, "/library/sections/all/all")) {
-        char group[128] = "";
-        qs_get(query, "group", group, sizeof group);
-        build_all(body, group, start, count);
+    } else if (!strncmp(path, "/library/sections/", 18)) {
+        /* клиент просит и /library/sections/fav, и /library/sections/fav/all */
+        const char *sec = path + 18;
+        char id[32];
+        copy_str(id, sizeof id, sec);
+        char *slash = strchr(id, '/');
+        if (slash) *slash = 0;
+        if (!strcmp(id, "fav") || !strcmp(id, "favorites")) {
+            list_channels(body, favs, fav_n, start, count);
+        } else if (!strcmp(id, "recent") || !strcmp(id, "recentlyAdded")) {
+            list_channels(body, recents, recent_n, start, count);
+        } else if (!strcmp(id, "now")) {
+            build_now(body, start, count);
+        } else if (!strcmp(id, "all")) {
+            char group[128] = "";
+            qs_get(query, "group", group, sizeof group);
+            build_all(body, group, start, count);
+        } else {
+            return 404;
+        }
     } else if (!strcmp(path, "/hubs/continueWatching/items")) {
         list_channels(body, recents, recent_n, start, count);
     } else if (!strcmp(path, "/library/recentlyAdded")) {
