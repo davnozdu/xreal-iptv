@@ -1954,6 +1954,37 @@ static int portal_dispatch(char *body, const char *path, const char *query, int 
 
 /* ------------------------------------------------------------ поток (HLS) */
 
+/* Все сегменты из свежего плейлиста — в фоновую подкачку: плеер не должен ждать
+ * сеть на границе сегмента (это те самые короткие подвисания картинки). */
+static void prefetch_playlist_segments(const char *text) {
+    char segs_local[6][600];
+    int n = 0;
+    const char *p = text;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l > 12 && !strncmp(p, "/seg/", 5)) {
+            const char *q = strstr(p, "?u=");
+            if (q && q < p + l) {
+                char enc[560];
+                size_t el = (size_t)(p + l - (q + 3));
+                if (el < sizeof enc) {
+                    memcpy(enc, q + 3, el);
+                    enc[el] = 0;
+                    char dec[600];
+                    if (b64url_dec(enc, dec, sizeof dec) > 0) {
+                        copy_str(segs_local[n % 6], sizeof segs_local[0], dec);
+                        n++;
+                    }
+                }
+            }
+        }
+        p = e ? e + 1 : NULL;
+    }
+    for (int k = 0; k < (n < 6 ? n : 6); k++)
+        if (segs_local[k][0]) prefetch(segs_local[k]);
+}
+
 static int live_text(const char *ch, const char *url, char *out, size_t cap) {
     int len = 0;
     char *cached = live_cached(ch, url, &len);
@@ -1961,6 +1992,7 @@ static int live_text(const char *ch, const char *url, char *out, size_t cap) {
         if ((size_t)len >= cap) return -1;
         memcpy(out, cached, (size_t)len);
         out[len] = 0;
+        prefetch_playlist_segments(out);
         return len;
     }
     char *body = malloc(262144);
@@ -1971,31 +2003,7 @@ static int live_text(const char *ch, const char *url, char *out, size_t cap) {
     free(body);
     if (r > 0) {
         live_store(ch, url, out, r);
-        /* подкачаем последние сегменты, с них начнётся живое воспроизведение */
-        const char *p = out;
-        char last[3][600];
-        int ln = 0;
-        while (p && *p) {
-            const char *e = strchr(p, '\n');
-            size_t l = e ? (size_t)(e - p) : strlen(p);
-            const char *q = NULL;
-            if (l > 12 && !strncmp(p, "/seg/", 5)) q = strstr(p, "?u=");
-            if (q && q < p + l) {
-                char enc[560];
-                size_t el = (size_t)(p + l - (q + 3));
-                if (el < sizeof enc) {
-                    memcpy(enc, q + 3, el);
-                    enc[el] = 0;
-                    char dec[600];
-                    if (b64url_dec(enc, dec, sizeof dec) > 0) {
-                        copy_str(last[ln % 3], sizeof last[0], dec);
-                        ln++;
-                    }
-                }
-            }
-            p = e ? e + 1 : NULL;
-        }
-        for (int k = 0; k < (ln < 3 ? ln : 3); k++) prefetch(last[k]);
+        prefetch_playlist_segments(out);
     }
     return r;
 }
