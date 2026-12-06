@@ -17,7 +17,8 @@ fi
 
 mkdir -p "$BASE/cache"
 if ! pidof iptv >/dev/null 2>&1; then
-    "$BIN" --config "$CONF" >>"$BASE/iptv.log" 2>&1 &
+    # iptv.c writes directly to /usrdata/iptv/iptv.log; redirecting stderr there too duplicated every line.
+    "$BIN" --config "$CONF" >/dev/null 2>&1 &
 fi
 
 # Ждём готовности сервера. Порты он открывает сразу, а плейлист (4084 канала)
