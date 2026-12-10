@@ -1,5 +1,7 @@
 # xreal-iptv
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 IPTV-клиент для очков **XREAL One Pro**: плейлист, ТВ-программа, избранное,
 недавние и поиск — отдельным пунктом **IPTV** в меню лаунчера, рядом с Plex,
 YouTube и Torrents.
@@ -109,3 +111,13 @@ IPTV: вышли — процесс завершается, память воз�
 
 `/status` показывает число каналов, каналов с программой, избранное и время
 загрузки кэшей.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
