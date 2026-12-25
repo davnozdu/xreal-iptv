@@ -29,6 +29,8 @@ jobs:
         with:
           fail_on_unmatched_files: true
           body: |
+            **Новое:** защищённые соединения (TLS) шифруются командами AES процессора, это быстрее и меньше греет.
+
             XREAL IPTV — плейлист из папки, EPG, избранное, логотипы каналов, HLS-прокси; экран — клиент xreal_plex (`--iptv`, пакет plex).
             Ставится установщиком [xreal-installer](https://github.com/davnozdu/xreal-installer) (пакет `iptv`). Плейлисты: `/media_data/iptv/`.
           files: |
