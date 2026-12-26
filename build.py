@@ -33,7 +33,7 @@ def main():
         cc = ['cc']
     else:
         cc = ['zig', 'cc', '-target', 'aarch64-linux-musl']
-    cmd = cc + ['-O2', '-std=gnu17', '-w',
+    cmd = cc + ['-O2', '-std=gnu17', '-DMINIZ_NO_DEFLATE_APIS', '-w',
                 f'-I{ROOT}/third_party/bearssl/inc', f'-I{ROOT}/third_party/bearssl/src',
                 f'-I{ROOT}/src', *map(str, SRC), *map(str, BEARSSL), '-o', str(target),
                 '-lpthread']

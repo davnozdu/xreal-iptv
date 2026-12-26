@@ -44,7 +44,7 @@ static int wait_fd(int fd, short events, long long deadline) {
         long long left = deadline - ms_now();
         if (left <= 0) return 0;
         int rc = poll(&p, 1, (int)(left > 1000 ? 1000 : left));
-        if (rc < 0 && errno == EINTR) continue;
+        if (rc == 0 || (rc < 0 && errno == EINTR)) continue;
         return rc > 0;
     }
 }
@@ -190,6 +190,7 @@ static void stream_free(struct hstream *s) {
     free(s->x509);
     free(s->ioc);
     free(s->iobuf);
+    s->ssl = s->x509 = s->ioc = s->iobuf = NULL;
     s->fd = -1;
 }
 
@@ -236,26 +237,31 @@ static int do_open(const char *url, const char *extra, int timeout_ms, struct hs
     /* заголовки ответа */
     char head[8192];
     int hn = 0;
+    char *hend = NULL;
     while (hn < (int)sizeof head - 1) {
-        int got = sock_read_raw(s, (unsigned char *)head + hn, 1);
-        if (got != 1) { stream_free(s); return -1; }
-        hn++;
-        if (hn >= 4 && !memcmp(head + hn - 4, "\r\n\r\n", 4)) break;
+        int got = sock_read_raw(s, (unsigned char *)head + hn, (int)sizeof head - 1 - hn);
+        if (got <= 0) { stream_free(s); return -1; }
+        int start = hn > 3 ? hn - 3 : 0;
+        hn += got;
+        head[hn] = 0;
+        hend = strstr(head + start, "\r\n\r\n");
+        if (hend) break;
     }
-    head[hn] = 0;
-    if (hn < 4) { stream_free(s); return -1; }
-    char *hend = strstr(head, "\r\n\r\n");
     if (!hend) { stream_free(s); return -1; }
     int status = 0;
     if (sscanf(head, "HTTP/%*s %d", &status) != 1) { stream_free(s); return -1; }
     r->status = status;
     char v[600];
     if (hdr_value(head, hend, "Content-Length", v, sizeof v)) {
-        r->length = atoll(v);
+        char *end;
+        errno = 0;
+        r->length = strtoll(v, &end, 10);
+        if (end == v || errno || r->length < 0) { stream_free(s); return -1; }
         s->remaining = r->length;
     }
-    if (hdr_value(head, hend, "Transfer-Encoding", v, sizeof v) && strstr(v, "chunked")) {
+    if (hdr_value(head, hend, "Transfer-Encoding", v, sizeof v) && !strncasecmp(v, "chunked", 7)) {
         r->chunked = 1;
+        r->length = -1;
         s->chunked = 1;
         s->remaining = -1;
         s->chunk_left = 0;
@@ -273,7 +279,7 @@ static int do_open(const char *url, const char *extra, int timeout_ms, struct hs
         memcpy(s->stash, hend + 4, (size_t)copy);
         s->stash_len = copy;
         s->stash_pos = 0;
-        if (s->remaining >= 0) s->remaining -= copy;
+        /* http_read counts these bytes when the caller consumes them. */
     }
 
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
@@ -283,9 +289,10 @@ static int do_open(const char *url, const char *extra, int timeout_ms, struct hs
             http_close(s);
             return do_open(next, extra, timeout_ms, s, r, depth + 1);
         }
+        stream_free(s);
         return -2;
     }
-    if (status != 200 && status != 206) return -2;
+    if (status != 200 && status != 206) { stream_free(s); return -2; }
     return 0;
 }
 
@@ -343,13 +350,14 @@ int http_read(struct hstream *s, void *buf, int len) {
         }
         int n = sock_read_raw(s, buf, want);
         if (n > 0 && s->remaining >= 0) s->remaining -= n;
+        if (n == 0 && s->remaining > 0) return -1;
         if (n == 0) s->eof = 1;
         return n;
     }
     for (;;) {
         if (s->chunk_crlf) {
             char crlf[2];
-            if (read_exact(s, crlf, 2) != 2) { s->eof = 1; return 0; }
+            if (read_exact(s, crlf, 2) != 2 || memcmp(crlf, "\r\n", 2)) return -1;
             s->chunk_crlf = 0;
         }
         if (s->chunk_done) { s->eof = 1; return 0; }
@@ -365,17 +373,18 @@ int http_read(struct hstream *s, void *buf, int len) {
             } else {
                 n = sock_read_raw(s, buf, want);
             }
-            if (n <= 0) { s->eof = 1; return n; }
+            if (n <= 0) return -1;
             s->chunk_left -= n;
             if (s->chunk_left == 0) s->chunk_crlf = 1;
             return n;
         }
         /* начало следующего куска */
         char line[64];
-        if (read_line(s, line, sizeof line) < 0) { s->eof = 1; return 0; }
+        if (read_line(s, line, sizeof line) < 0) return -1;
         char *end;
-        unsigned long size = strtoul(line, &end, 16);
-        if (end == line) { s->eof = 1; return 0; }
+        errno = 0;
+        long long size = strtoll(line, &end, 16);
+        if (errno || end == line || size < 0 || (*end && *end != ';')) return -1;
         if (size == 0) {
             s->chunk_done = 1;
             s->eof = 1;
@@ -388,11 +397,17 @@ int http_read(struct hstream *s, void *buf, int len) {
 int http_get_all(const char *url, char *out, size_t cap, int timeout_ms) {
     struct hstream s;
     struct hresp r;
+    if (!out || !cap) return -2;
     if (http_open(url, NULL, timeout_ms, &s, &r) != 0) return -1;
     size_t total = 0;
     int rc = 0;
     for (;;) {
-        if (total + 1 >= cap) { rc = -2; break; }
+        if (total + 1 >= cap) {
+            char extra;
+            int n = http_read(&s, &extra, 1);
+            rc = n > 0 ? -2 : n;
+            break;
+        }
         int n = http_read(&s, out + total, (int)(cap - 1 - total));
         if (n < 0) { rc = -1; break; }
         if (n == 0) break;

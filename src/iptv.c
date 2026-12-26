@@ -91,9 +91,12 @@ static int chan_n;
 static struct prog *epgs;
 static unsigned char *epg_n;
 
+/* Keep channel indices stable from lookup to XML generation. Lock order:
+ * catalog_lock, then data_lock. Do not hold either across network I/O. */
+static pthread_mutex_t catalog_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t data_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int running = 1;
-static time_t m3u_loaded_at, epg_loaded_at;
+static _Atomic time_t m3u_loaded_at, epg_loaded_at;
 static char m3u_source[600];     /* что реально прочитано: файл или URL */
 static time_t m3u_source_mtime;
 static long m3u_source_size;
@@ -466,9 +469,12 @@ static int chan_by_id(const char *id) {
     return -1;
 }
 
-static void parse_m3u(const char *text) {
+static void favorites_load(void);
+static void recents_load(void);
+
+static int parse_m3u(const char *text) {
     struct channel *nc = calloc(MAX_CH, sizeof(*nc));
-    if (!nc) return;
+    if (!nc) return -1;
     int n = 0;
     char line[1024];
     size_t ll = 0;
@@ -531,15 +537,35 @@ static void parse_m3u(const char *text) {
     if (!n) {
         logf_("плейлист: каналов не найдено");
         free(nc);
-        return;
+        return -1;
     }
+    pthread_mutex_lock(&catalog_lock);
     pthread_mutex_lock(&data_lock);
+    int changed = n != chan_n;
+    for (int i = 0; !changed && i < n; i++)
+        changed = strcmp(nc[i].id, chans[i].id) != 0;
+    if (changed) {
+        /* The old guide is indexed by position, not channel ID. */
+        free(epgs);
+        free(epg_n);
+        epgs = NULL;
+        epg_n = NULL;
+        epg_loaded_at = 0;
+    } else if (epg_n) {
+        for (int i = 0; i < n; i++) nc[i].has_epg = epg_n[i] > 0;
+    }
     free(chans);
     chans = nc;
     chan_n = n;
     pthread_mutex_unlock(&data_lock);
+    if (changed) {
+        favorites_load();
+        recents_load();
+    }
+    pthread_mutex_unlock(&catalog_lock);
     logf_("плейлист: %d каналов, строк %d, разбор %lld мс", n, lines, ms_now() - t_start);
     name_tab_build();
+    return 0;
 }
 
 static void save_playlist_cache(void) {
@@ -685,12 +711,14 @@ static int fetch_playlist(void) {
     }
     if (n <= 0) { logf_("плейлист: ошибка чтения %s (%d)", src, n); free(body); return -1; }
     long long t1 = ms_now();
-    parse_m3u(body);
+    int parsed = parse_m3u(body);
     long long t2 = ms_now();
     free(body);
     logf_("плейлист: %d КБ, чтение %lld мс, разбор %lld мс", n / 1024, t1 - t0, t2 - t1);
-    if (chan_n <= 0) return -1;
+    if (parsed != 0) return -1;
+    pthread_mutex_lock(&catalog_lock);
     copy_str(m3u_source, sizeof m3u_source, src);
+    pthread_mutex_unlock(&catalog_lock);
     m3u_source_mtime = mt;
     m3u_source_size = sz;
     long long t3 = ms_now();
@@ -1140,9 +1168,10 @@ static int fetch_epg(void) {
     }
     if (g) tinfl_init(&g->d);
     long long total = 0;
+    int complete = 0;
     for (;;) {
         int n = http_read(&s, buf, 65536);
-        if (n <= 0) break;
+        if (n <= 0) { complete = n == 0; break; }
         total += n;
         if (!gz) { epg_feed(c, (char *)buf, n); }
         else if (!g->header_done) {
@@ -1166,7 +1195,7 @@ static int fetch_epg(void) {
     free(buf);
     free(g);
     int have = 0;
-    if (c->prog_started) {
+    if (complete && c->prog_started) {
         for (int i = 0; i < chan_n; i++) if (c->newn[i]) { have++; }
     }
     if (have > 0) {
@@ -1291,7 +1320,7 @@ static int epg_next_locked(int ci, long long now) {
 struct seg_ent {
     char url[600];
     unsigned char *data;
-    int len;
+    int len, capacity, readers;
     time_t at;
 };
 
@@ -1300,59 +1329,95 @@ static struct seg_ent segs[SEG_SLOTS];
 static long seg_bytes;
 static pthread_mutex_t seg_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int seg_get(const char *url, unsigned char **data) {
-    int hit = -1;
+/* A reader pins its slot across send(), never the entire cache lock. */
+static struct seg_ent *seg_acquire(const char *url) {
+    struct seg_ent *hit = NULL;
     pthread_mutex_lock(&seg_lock);
-    long long now = (long long)time(NULL);
+    time_t now = time(NULL);
     for (int i = 0; i < SEG_SLOTS; i++) {
-        if (!segs[i].data) continue;
-        if (now - (long long)segs[i].at > 180) {
-            seg_bytes -= segs[i].len;
-            free(segs[i].data);
-            memset(&segs[i], 0, sizeof segs[i]);
-            continue;
+        struct seg_ent *e = &segs[i];
+        if (e->data && now - e->at <= 180 && !strcmp(e->url, url)) {
+            e->readers++;
+            hit = e;
+            break;
         }
-        if (!strcmp(segs[i].url, url)) { hit = i; break; }
     }
-    if (hit >= 0) { *data = segs[hit].data; }
     pthread_mutex_unlock(&seg_lock);
-    return hit >= 0 ? segs[hit].len : -1;
+    return hit;
 }
 
-static void seg_put(const char *url, const unsigned char *data, int len) {
-    if (len <= 0 || len > SEG_MAX_KEEP) return;
+static void seg_release(struct seg_ent *e) {
     pthread_mutex_lock(&seg_lock);
-    int slot = -1, oldest = -1;
-    long long oldest_at = 0;
-    for (int i = 0; i < SEG_SLOTS; i++) {
-        if (!segs[i].data) { slot = i; break; }
-        if (!strcmp(segs[i].url, url)) { slot = i; break; }
-        if (oldest < 0 || (long long)segs[i].at < oldest_at) { oldest = i; oldest_at = segs[i].at; }
-    }
-    if (slot < 0) slot = oldest;
-    if (slot < 0) { pthread_mutex_unlock(&seg_lock); return; }
-    if (segs[slot].data) { seg_bytes -= segs[slot].len; free(segs[slot].data); }
-    while (seg_bytes + len > SEG_CACHE_MAX && oldest >= 0) {
-        int victim = -1;
-        long long va = 0;
-        for (int i = 0; i < SEG_SLOTS; i++) {
-            if (!segs[i].data || i == slot) continue;
-            if (victim < 0 || (long long)segs[i].at < va) { victim = i; va = segs[i].at; }
-        }
-        if (victim < 0) break;
-        seg_bytes -= segs[victim].len;
-        free(segs[victim].data);
-        memset(&segs[victim], 0, sizeof segs[victim]);
-    }
-    unsigned char *copy = malloc((size_t)len);
-    if (!copy) { pthread_mutex_unlock(&seg_lock); return; }
-    memcpy(copy, data, (size_t)len);
-    segs[slot].data = copy;
-    segs[slot].len = len;
-    segs[slot].at = time(NULL);
-    copy_str(segs[slot].url, sizeof segs[slot].url, url);
-    seg_bytes += len;
+    e->readers--;
     pthread_mutex_unlock(&seg_lock);
+}
+
+static void seg_drop(struct seg_ent *e) {
+    seg_bytes -= e->capacity;
+    free(e->data);
+    memset(e, 0, sizeof *e);
+}
+
+/* Takes ownership, including when all slots are busy. */
+static void seg_put(const char *url, unsigned char *data, int len, int capacity) {
+    if (len <= 0 || len > capacity || capacity > SEG_MAX_KEEP || capacity > SEG_CACHE_MAX || strlen(url) >= sizeof segs[0].url) {
+        free(data);
+        return;
+    }
+    struct seg_ent *slot = NULL;
+    pthread_mutex_lock(&seg_lock);
+    for (int i = 0; i < SEG_SLOTS; i++) {
+        struct seg_ent *e = &segs[i];
+        if (!e->data && !slot) slot = e;
+        if (e->data && !strcmp(e->url, url)) {
+            if (e->readers) goto done;
+            seg_drop(e);
+            slot = e;
+            break;
+        }
+    }
+    while (!slot || seg_bytes + capacity > SEG_CACHE_MAX) {
+        struct seg_ent *oldest = NULL;
+        for (int i = 0; i < SEG_SLOTS; i++) {
+            struct seg_ent *e = &segs[i];
+            if (e->data && !e->readers && (!oldest || e->at < oldest->at)) oldest = e;
+        }
+        if (!oldest) goto done;
+        seg_drop(oldest);
+        slot = oldest;
+    }
+    slot->data = data;
+    slot->len = len;
+    slot->at = time(NULL);
+    copy_str(slot->url, sizeof slot->url, url);
+    slot->capacity = capacity;
+    seg_bytes += capacity;
+    data = NULL;
+done:
+    pthread_mutex_unlock(&seg_lock);
+    free(data);
+}
+
+/* Unknown-length segments grow on demand. Never store a partial segment. */
+static void collect_segment(unsigned char **mem, int *cap, int *total, const unsigned char *buf, int n) {
+    if (!*mem) return;
+    if (n > SEG_MAX_KEEP - *total || n > SEG_CACHE_MAX - *total) goto discard;
+    if (*total + n > *cap) {
+        int size = *cap * 2;
+        if (size < *total + n) size = *total + n;
+        if (size > SEG_MAX_KEEP) size = SEG_MAX_KEEP;
+        if (size > SEG_CACHE_MAX) size = (int)SEG_CACHE_MAX;
+        unsigned char *next = realloc(*mem, (size_t)size);
+        if (!next) goto discard;
+        *mem = next;
+        *cap = size;
+    }
+    memcpy(*mem + *total, buf, (size_t)n);
+    *total += n;
+    return;
+discard:
+    free(*mem);
+    *mem = NULL;
 }
 
 /* live-плейлисты: короткий кэш, чтобы плеер не дёргал провайдера чаще раза в 1.5 с */
@@ -1360,19 +1425,21 @@ struct live_ent { char ch[12]; char url[600]; char *text; int len; time_t at; };
 static struct live_ent lives[8];
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static char *live_cached(const char *ch, const char *url, int *len) {
-    char *out = NULL;
+static int live_cached(const char *ch, const char *url, char *out, size_t cap) {
+    int len = -1;
     pthread_mutex_lock(&live_lock);
     for (int i = 0; i < 8; i++) {
         if (lives[i].text && !strcmp(lives[i].ch, ch) && !strcmp(lives[i].url, url) &&
             time(NULL) - lives[i].at <= 2) {
-            out = lives[i].text;
-            *len = lives[i].len;
+            if ((size_t)lives[i].len < cap) {
+                len = lives[i].len;
+                memcpy(out, lives[i].text, (size_t)len + 1);
+            }
             break;
         }
     }
     pthread_mutex_unlock(&live_lock);
-    return out;
+    return len;
 }
 
 static void live_store(const char *ch, const char *url, const char *text, int len) {
@@ -1404,8 +1471,8 @@ static pthread_mutex_t pf_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pf_cond = PTHREAD_COND_INITIALIZER;
 
 static void prefetch(const char *url) {
-    unsigned char *dummy;
-    if (seg_get(url, &dummy) >= 0) return;
+    struct seg_ent *cached = seg_acquire(url);
+    if (cached) { seg_release(cached); return; }
     pthread_mutex_lock(&pf_lock);
     if (pf_n < 8) {
         int dup = 0;
@@ -1440,18 +1507,17 @@ static void *prefetch_thread(void *arg) {
         struct hstream s;
         struct hresp r;
         if (http_open(url, NULL, 25000, &s, &r) != 0) continue;
-        int cap = r.length > 0 && r.length <= SEG_MAX_KEEP ? (int)r.length : SEG_MAX_KEEP;
-        unsigned char *mem = malloc((size_t)cap);
+        int cap = r.length > 0 && r.length <= SEG_MAX_KEEP ? (int)r.length : 65536;
+        unsigned char *mem = r.status == 200 && r.length <= SEG_MAX_KEEP && r.length <= SEG_CACHE_MAX
+                           ? malloc((size_t)cap) : NULL;
         int total = 0;
-        if (mem) {
-            for (;;) {
-                int n = http_read(&s, buf, 65536);
-                if (n <= 0) break;
-                if (total + n <= cap) { memcpy(mem + total, buf, (size_t)n); total += n; }
-            }
-            if (total > 0) seg_put(url, mem, total);
-            free(mem);
+        while (mem) {
+            int n = http_read(&s, buf, 65536);
+            if (n == 0) { seg_put(url, mem, total, cap); mem = NULL; break; }
+            if (n < 0) break;
+            collect_segment(&mem, &cap, &total, buf, n);
         }
+        free(mem);
         http_close(&s);
     }
     free(buf);
@@ -1526,14 +1592,15 @@ static int rewrite_hls(const char *base, const char *body, char *out, size_t cap
 
 /* ------------------------------------------------------------ HTTP-сервер */
 
-static void send_all(int fd, const void *data, size_t len) {
+static int send_all(int fd, const void *data, size_t len) {
     const char *p = data;
     while (len) {
         ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
         if (n > 0) { p += n; len -= (size_t)n; continue; }
-        if (n < 0 && (errno == EINTR || errno == EAGAIN)) { usleep(1000); continue; }
-        break;
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
     }
+    return 0;
 }
 
 static void respond(int fd, int status, const char *ctype, const char *extra,
@@ -1612,7 +1679,9 @@ static int qs_get(const char *query, const char *key, char *out, size_t cap) {
 static int page_arg(const char *query, const char *key, int def) {
     char v[32];
     if (!qs_get(query, key, v, sizeof v) || !v[0]) return def;
-    return atoi(v);
+    char *end;
+    long n = strtol(v, &end, 10);
+    return *end || n < 0 || n > INT32_MAX ? def : (int)n;
 }
 
 /* ------------------------------------------------------------ портал (XML) */
@@ -1662,6 +1731,8 @@ static void channel_sub_locked(int i, char *out, size_t cap) {
 /* Список каналов по индексам. Возврат длины тела. */
 static int list_channels(char *body, const int *idx, int total, int start, int count) {
     size_t o = 0;
+    if (start > total) start = total;
+    if (count > total - start) count = total - start;
     o += (size_t)snprintf(body + o, BODY_MAX - o,
                           "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", count, total);
     pthread_mutex_lock(&data_lock);
@@ -1689,6 +1760,7 @@ static int list_channels(char *body, const int *idx, int total, int start, int c
 
 static int build_now(char *body, int start, int count) {
     int *idx = malloc((size_t)chan_n * sizeof(int) + 8);
+    if (!idx) return 0;
     int n = 0;
     long long now = (long long)time(NULL);
     pthread_mutex_lock(&data_lock);
@@ -1709,8 +1781,10 @@ static int build_all(char *body, const char *group, int start, int count) {
         pthread_mutex_unlock(&data_lock);
         size_t o = 0;
         int shown = 0;
+        int page = start < n ? n - start : 0;
+        if (page > count) page = count;
         o += (size_t)snprintf(body + o, BODY_MAX - o,
-                              "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", n, n);
+                              "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", page, n);
         for (int i = 0; i < n; i++) {
             if (i < start) continue;
             if (shown >= count) break;
@@ -1728,6 +1802,7 @@ static int build_all(char *body, const char *group, int start, int count) {
         return (int)strlen(body);
     }
     int *idx = malloc((size_t)chan_n * sizeof(int) + 8);
+    if (!idx) return 0;
     int n = 0;
     pthread_mutex_lock(&data_lock);
     for (int i = 0; i < chan_n; i++) if (!strcmp(chans[i].group, group)) idx[n++] = i;
@@ -1794,13 +1869,14 @@ static int build_children(char *body, const char *key, int start, int count) {
     /* ближайшие к «сейчас» — в конце; показываем все, начиная с текущей */
     int first = 0;
     long long now = (long long)time(NULL);
-    for (int k = 0; k < n; k++) {
-        struct prog *p = &epgs[(size_t)i * EPG_MAX + k];
-        if (p->stop > now) { first = k; break; }
-    }
+    while (first < n && epgs[(size_t)i * EPG_MAX + first].stop <= now) first++;
+    int total = n - first;
+    if (start > total) start = total;
+    if (count > total - start) count = total - start;
+    first += start;
     o += (size_t)snprintf(body + o, BODY_MAX - o,
-                          "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", n - first, n - first);
-    for (int k = first, shown = 0; k < n && shown < count; k++, shown++) {
+                          "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", count, total);
+    for (int k = first; k < first + count; k++) {
         struct prog *p = &epgs[(size_t)i * EPG_MAX + k];
         char t1[8], t2[8], title[200], esc_t[400], esc_s[400];
         fmt_time(p->start, p->off, t1, sizeof t1);
@@ -1855,6 +1931,7 @@ static int build_search(char *body, const char *query, int start, int count) {
     utf8_lower(query, q, sizeof q);
     if (!q[0]) return 0;
     int *idx = malloc((size_t)chan_n * sizeof(int) + 8);
+    if (!idx) return 0;
     int n = 0;
     pthread_mutex_lock(&data_lock);
     for (int i = 0; i < chan_n; i++) {
@@ -2003,12 +2080,8 @@ static void prefetch_playlist_segments(const char *text) {
 }
 
 static int live_text(const char *ch, const char *url, char *out, size_t cap) {
-    int len = 0;
-    char *cached = live_cached(ch, url, &len);
-    if (cached) {
-        if ((size_t)len >= cap) return -1;
-        memcpy(out, cached, (size_t)len);
-        out[len] = 0;
+    int len = live_cached(ch, url, out, cap);
+    if (len >= 0) {
         prefetch_playlist_segments(out);
         return len;
     }
@@ -2026,12 +2099,12 @@ static int live_text(const char *ch, const char *url, char *out, size_t cap) {
 }
 
 static void serve_segment(int fd, const char *url, const char *range, int head_only) {
-    unsigned char *cached = NULL;
-    int clen = range[0] ? -1 : seg_get(url, &cached);
-    if (clen >= 0) {
+    struct seg_ent *cached = range[0] ? NULL : seg_acquire(url);
+    if (cached) {
         char extra[160] = "";
         snprintf(extra, sizeof extra, "Accept-Ranges: bytes\r\n");
-        respond(fd, 200, "video/mp2t", extra, (const char *)cached, clen);
+        respond(fd, 200, "video/mp2t", extra, (const char *)cached->data, cached->len);
+        seg_release(cached);
         return;
     }
     struct hstream s;
@@ -2046,38 +2119,35 @@ static void serve_segment(int fd, const char *url, const char *range, int head_o
     }
     char head[512];
     const char *ctype = r.ctype[0] ? r.ctype : "video/mp2t";
+    char length[64] = "", content_range[128] = "";
+    if (r.length >= 0) snprintf(length, sizeof length, "Content-Length: %lld\r\n", r.length);
+    if (r.content_range[0]) snprintf(content_range, sizeof content_range, "Content-Range: %s\r\n", r.content_range);
     int hn = snprintf(head, sizeof head,
-                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n%s%s%s"
-                      "Connection: close\r\n\r\n",
-                      r.status, r.status == 206 ? "Partial Content" : "OK", ctype,
-                      r.length >= 0 ? "" : "",
-                      r.content_range[0] ? "Content-Range: " : "", r.content_range);
-    if (r.length >= 0) {
-        hn = snprintf(head, sizeof head,
-                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lld\r\n"
-                      "Accept-Ranges: bytes\r\n%s%sConnection: close\r\n\r\n",
-                      r.status, r.status == 206 ? "Partial Content" : "OK", ctype, r.length,
-                      r.content_range[0] ? "Content-Range: " : "", r.content_range);
+                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n%s%sConnection: close\r\n\r\n",
+                      r.status, r.status == 206 ? "Partial Content" : "OK", ctype, length, content_range);
+    if (hn <= 0 || hn >= (int)sizeof head || send_all(fd, head, (size_t)hn) || head_only) {
+        http_close(&s);
+        return;
     }
-    send_all(fd, head, (size_t)hn);
-    if (head_only) { http_close(&s); return; }
-    int cap = r.length > 0 && r.length <= SEG_MAX_KEEP ? (int)r.length : SEG_MAX_KEEP;
-    unsigned char *mem = (!range[0] && r.length <= SEG_MAX_KEEP) ? malloc((size_t)cap) : NULL;
-    int total = 0;
     unsigned char *buf = malloc(65536);
-    if (!buf) { http_close(&s); close(fd); return; }
+    if (!buf) { http_close(&s); return; }
+    int cap = r.length > 0 && r.length <= SEG_MAX_KEEP ? (int)r.length : 65536;
+    unsigned char *mem = !range[0] && r.status == 200 && r.length <= SEG_MAX_KEEP && r.length <= SEG_CACHE_MAX
+                       ? malloc((size_t)cap) : NULL;
+    int total = 0;
     for (;;) {
         int n = http_read(&s, buf, 65536);
-        if (n <= 0) break;
-        send_all(fd, buf, (size_t)n);
-        if (mem && total + n <= cap) { memcpy(mem + total, buf, (size_t)n); total += n; }
+        if (n == 0) {
+            if (mem) seg_put(url, mem, total, cap);
+            mem = NULL;
+            break;
+        }
+        if (n < 0 || send_all(fd, buf, (size_t)n)) break;
+        collect_segment(&mem, &cap, &total, buf, n);
     }
+    free(mem);
     free(buf);
     http_close(&s);
-    if (mem) {
-        if (total > 0) seg_put(url, mem, total);
-        free(mem);
-    }
 }
 
 static void serve_key(int fd, const char *url, int head_only) {
@@ -2094,11 +2164,10 @@ static void serve_logo(int fd, const char *path, int head_only) {
     size_t n = strcspn(p, "/?");
     if (!n || n >= sizeof id) { respond(fd, 404, "text/plain", NULL, "no logo", 7); return; }
     memcpy(id, p, n); id[n] = 0;
-    int i = chan_by_id(id);
-    if (i < 0) { respond(fd, 404, "text/plain", NULL, "no logo", 7); return; }
-    char url[512];
+    char url[512] = "";
     pthread_mutex_lock(&data_lock);
-    copy_str(url, sizeof url, chans[i].logo);
+    int i = chan_by_id(id);
+    if (i >= 0) copy_str(url, sizeof url, chans[i].logo);
     pthread_mutex_unlock(&data_lock);
     if (!url[0]) { respond(fd, 404, "text/plain", NULL, "no logo", 7); return; }
     char *data = malloc(512 * 1024);
@@ -2129,12 +2198,12 @@ static void stream_dispatch(int fd, struct reqline *q) {
         if (l >= sizeof id) { respond(fd, 404, "text/plain", NULL, "no", 2); return; }
         memcpy(id, p, l);
         id[l] = 0;
-        int i = chan_by_id(id);
-        if (i < 0) { respond(fd, 404, "text/plain", NULL, "no channel", 10); return; }
         char base[600];
         pthread_mutex_lock(&data_lock);
-        copy_str(base, sizeof base, stream_url_for(i));
+        int i = chan_by_id(id);
+        if (i >= 0) copy_str(base, sizeof base, stream_url_for(i));
         pthread_mutex_unlock(&data_lock);
+        if (i < 0) { respond(fd, 404, "text/plain", NULL, "no channel", 10); return; }
         char *body = malloc(262144);
         if (!body) { respond(fd, 503, "text/plain", NULL, "mem", 3); return; }
         int n = live_text(id, base, body, 262144);
@@ -2159,7 +2228,9 @@ static void stream_dispatch(int fd, struct reqline *q) {
     }
     if (!strcmp(q->path, "/status")) {
         char body[256];
+        pthread_mutex_lock(&catalog_lock);
         int n = snprintf(body, sizeof body, "{\"channels\":%d,\"favorites\":%d}", chan_n, fav_n);
+        pthread_mutex_unlock(&catalog_lock);
         respond(fd, 200, "application/json", NULL, body, n);
         return;
     }
@@ -2201,22 +2272,36 @@ static void *refresh_thread(void *arg) {
 
 /* после нового EPG индексы каналов прежние; ничего не делаем, но оставим хук */
 
+/* Read only complete headers. One deadline covers all fragments. */
+static int read_http_header(int fd, char *buf, size_t cap, int timeout_ms) {
+    long long deadline = ms_now() + timeout_ms;
+    size_t n = 0;
+    while (n + 1 < cap) {
+        long long left = deadline - ms_now();
+        if (left <= 0) break;
+        struct pollfd p = { fd, POLLIN, 0 };
+        int ready = poll(&p, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
+        ssize_t r = recv(fd, buf + n, cap - n - 1, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        size_t start = n > 3 ? n - 3 : 0;
+        n += (size_t)r;
+        buf[n] = 0;
+        char *end = strstr(buf + start, "\r\n\r\n");
+        if (end) { end[4] = 0; return 0; }
+    }
+    return -1;
+}
+
 static void *conn_thread(void *arg) {
     int fd = (int)(intptr_t)arg;
+    struct timeval timeout = { .tv_sec = 10 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
     char raw[9216];
-    int n = 0;
-    long long deadline = ms_now() + 5000;
-    while (n < (int)sizeof raw - 1 && ms_now() < deadline) {
-        struct pollfd p = { fd, POLLIN, 0 };
-        if (poll(&p, 1, 500) <= 0) break;
-        ssize_t r = recv(fd, raw + n, sizeof raw - 1 - (size_t)n, 0);
-        if (r <= 0) break;
-        n += (int)r;
-        raw[n] = 0;
-        if (strstr(raw, "\r\n\r\n")) break;
-    }
     struct reqline q;
-    if (n > 0 && parse_request(raw, &q) == 0) {
+    if (read_http_header(fd, raw, sizeof raw, 5000) == 0 && parse_request(raw, &q) == 0) {
         if (q.head_only && !strncmp(q.path, "/seg", 4)) q.head_only = 0;
         if (!strncmp(q.path, "/thumb/", 7)) {
             serve_logo(fd, q.path, q.head_only);
@@ -2227,7 +2312,9 @@ static void *conn_thread(void *arg) {
         } else {
             char *body = malloc(BODY_MAX);
             if (body) {
+                pthread_mutex_lock(&catalog_lock);
                 int status = portal_dispatch(body, q.path, q.query, cfg.sport);
+                pthread_mutex_unlock(&catalog_lock);
                 const char *ct = status == 200 && q.path[0] == '/' && strstr(q.path, "status") ?
                                  "application/json" : "text/xml; charset=utf-8";
                 respond(fd, status, ct, NULL, body, (int)strlen(body));
